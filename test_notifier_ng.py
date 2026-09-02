@@ -3581,6 +3581,50 @@ sys.exit(1)
                 self.assertEqual(proc.returncode, 2, proc.stderr)
                 self.assertIn("allow_insecure_http must be a boolean", proc.stderr)
 
+    def test_transport_sources_filter_routes_by_source(self):
+        event_nzm = {"version": 1, "source": "nzm", "subject": "fleet:drain", "state": "idle",
+                     "mode": "event", "event_id": "f1"}
+        event_omp = {"version": 1, "source": "omp", "subject": "sess:1", "state": "idle",
+                     "mode": "event", "event_id": "o1"}
+        with CaptureServer() as server, TempState() as ts:
+            config = {"transports": [
+                {**self.NTFY, "url": server.url, "sources": ["nzm"]},
+                {**self.NTFY, "id": "ntfy-all", "url": server.url},
+            ]}
+            proc, state_path = self.run_ingest(ts, config, [event_nzm, event_omp])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            paths = [request["path"] for request in server.requests]
+            self.assertEqual(paths.count("/"), 3, paths)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(state["subjects"]), 2, state)
+            # The filtered transport never handled the omp event; it must not
+            # be marked delivered there.
+            self.assertEqual(state["subjects"]["omp\0sess:1"]["delivered"], ["ntfy-all"])
+            self.assertEqual(
+                sorted(state["subjects"]["nzm\0fleet:drain"]["delivered"]), ["ntfy-a", "ntfy-all"]
+            )
+
+    def test_transport_sources_must_be_nonempty_string_array(self):
+        for bad in ([], ["", [1], "nzm"]):
+            with self.subTest(value=bad):
+                with TempState() as ts:
+                    proc, _ = self.run_ingest(
+                        ts, {"transports": [{**self.NTFY, "url": "http://127.0.0.1:9", "sources": bad}]}, []
+                    )
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("sources", proc.stderr)
+
+    def test_transport_sources_absent_means_all_sources(self):
+        event = {"version": 1, "source": "anything", "subject": "x", "state": "idle",
+                 "mode": "event", "event_id": "e1"}
+        with CaptureServer() as server, TempState() as ts:
+            config = {"transports": [{**self.NTFY, "url": server.url}]}
+            proc, state_path = self.run_ingest(ts, config, [event])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(len(server.requests), 1)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["subjects"]["anything\0x"]["delivered"], ["ntfy-a"])
+
 
 class OpenAICompatibleSummarizerTests(unittest.TestCase):
     """Contract tests for the OpenAI-compatible summarizer adapter."""

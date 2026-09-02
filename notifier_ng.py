@@ -31,7 +31,7 @@ STATES = {"active", "idle", "stopped", "error"}
 MODES = {"event", "snapshot"}
 NOTIFY_STATES = {"idle", "stopped", "error"}
 TOP_CONFIG_KEYS = {"env_file", "env_files", "transports", "summarizer", "include_message_text", "allow_remote_context"}
-COMMON_TRANSPORT_KEYS = {"id", "type", "url", "url_env", "token_env", "allow_insecure_http"}
+COMMON_TRANSPORT_KEYS = {"id", "type", "url", "url_env", "token_env", "allow_insecure_http", "sources"}
 SUMMARIZER_KEYS = {
     "command", "timeout_seconds", "last_items", "max_item_chars", "max_context_chars",
     "max_summary_chars", "max_summary_output_bytes", "states",
@@ -81,6 +81,7 @@ class Transport:
     token_env: str | None = None
     allow_insecure_http: bool = False
     service: str | None = None
+    sources: frozenset[str] | None = None  # None = all sources
 
 
 @dataclasses.dataclass(frozen=True)
@@ -349,6 +350,12 @@ def load_config(path: Path) -> Config:
         if kind == "home_assistant" and token_env is None:
             raise NotifierError(f"{item_path}.token_env is required for home_assistant")
         configured_id = _optional_string(value.get("id"), f"{item_path}.id")
+        sources: frozenset[str] | None = None
+        if "sources" in value:
+            raw_sources = value["sources"]
+            if not isinstance(raw_sources, list) or not raw_sources or not all(isinstance(s, str) and s for s in raw_sources):
+                raise NotifierError(f"{item_path}.sources must be a non-empty array of non-empty strings")
+            sources = frozenset(raw_sources)
         identity = configured_id or hashlib.sha256(json.dumps({"type": kind, "url": url, "service": service, "token_env": token_env, "allow_insecure_http": allow_insecure_http}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
         if identity in seen:
             raise NotifierError(f"duplicate transport id {identity!r}")
@@ -356,6 +363,7 @@ def load_config(path: Path) -> Config:
         transports.append(Transport(
             id=identity, type=kind, url=url, token_env=token_env,
             allow_insecure_http=allow_insecure_http, service=service,
+            sources=sources,
         ))
     include_message_text = _strict_bool(raw["include_message_text"], "config.include_message_text") if "include_message_text" in raw else False
     allow_remote_context = _strict_bool(raw["allow_remote_context"], "config.allow_remote_context") if "allow_remote_context" in raw else False
@@ -752,6 +760,8 @@ def process_event(event: Event, config: Config, state_path: Path) -> list[str]:
         delivered = set(entry["delivered"])
         for transport in config.transports:
             if transport.id in delivered:
+                continue
+            if transport.sources is not None and event.source not in transport.sources:
                 continue
             try:
                 send_notification(transport, event, message_override, include_message=config.include_message_text)

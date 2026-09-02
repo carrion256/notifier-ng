@@ -334,6 +334,7 @@ rejected):
 | `token_env` | string | name of an environment variable holding the bearer token; required for `home_assistant` |
 | `allow_insecure_http` | boolean, default `false` | permit plain HTTP to a non-loopback host |
 | `service` | string | `home_assistant` only: the notify service name (e.g. `mobile_app_your_device`) |
+| `sources` | array of strings (optional) | deliver only events whose `source` is in this array; absent means all sources. Example: `"sources": ["nzm"]` sends only NZM events to this transport |
 
 Request shapes (as built by the core):
 
