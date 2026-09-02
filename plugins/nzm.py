@@ -15,6 +15,9 @@ normalized snapshot NDJSON record is emitted per subject:
 
   * session stopped / agent Stopped          -> state stopped
   * agent Error                              -> state error (needs attention)
+  * agent Waiting                            -> state idle with
+      metadata.robot_status "Waiting" (needs attention: clarification
+      prompt; counts as idle in the fleet drain ratio)
   * probe unknown, lifecycle running         -> no record (missing evidence
     must never fabricate a notification)
   * probe observed, first observation        -> baseline, no record
@@ -26,13 +29,25 @@ normalized snapshot NDJSON record is emitted per subject:
       NZM_QUIET_SECONDS                      -> idle with
       metadata.signal = "quiet_only"
 
-While a notifiable state persists (quiet past threshold, stopped, error)
-the current evidence is re-emitted on every run: the notifier core owns
+While a notifiable state persists (quiet past threshold, stopped, error,
+waiting) the current evidence is re-emitted on every run: the notifier core owns
 delivery deduplication (state/event_id fingerprint plus delivered
 transports) and requires consecutive identical emissions before the first
 delivery, so one-shot emissions would never be delivered. Rearms always
 carry state "active" so the core re-arms its fingerprint state. Records
 carry no `event_id` (frozen contract).
+
+Fleet drain gate (subject `fleet:drain`): over tasked agents (Idle, Busy,
+Waiting) in running sessions, when idle_ratio = (Idle + Waiting) / tasked
+crosses NZM_DRAIN_RATIO (default 0.7) with at least NZM_DRAIN_MIN_AGENTS
+tasked agents (default 2), one state-idle drain record is emitted naming
+the idle agents; it is re-emitted unchanged every run while the fired
+state persists. The gate re-arms silently (state-active record, never
+delivered) when the ratio drops below the threshold or no tasked agents
+remain. Below the minimum agent count the gate is baseline/unarmed.
+Error and Stopped agents are excluded from the ratio (they have their own
+notification path). Drain gate env: NZM_DRAIN_RATIO (0.0-1.0),
+NZM_DRAIN_MIN_AGENTS (>=1).
 
 Hysteresis lives in `$XDG_STATE_HOME/notifier-ng/nzm-activity.json` (default
 state home: `~/.local/state`). A sibling flock target
@@ -70,7 +85,7 @@ SIGNALS = {"screen_observed", "lifecycle", "probe_failed"}
 LIFECYCLES = {"running", "stopped", "error"}
 ROBOT_SESSION_STATUSES = {"running", "stopped"}
 ROBOT_AGENT_STATUSES = {"Idle", "Busy", "Waiting", "Error", "Unknown", "Stopped"}
-STATE_EMITTED = {"active", "idle", "stopped", "error"}
+STATE_EMITTED = {"active", "idle", "stopped", "error", "waiting"}
 
 ACTIVITY_ENVELOPE_KEYS = frozenset(("version", "generated_at", "agents"))
 ACTIVITY_AGENT_KEYS = frozenset(
@@ -102,6 +117,10 @@ ROBOT_AGENT_KEYS = frozenset(
     )
 )
 STATE_ENTRY_KEYS = frozenset(("screen_hash", "hash_seen_at", "emitted"))
+FLEET_STATE_KEYS = frozenset(("fired", "since"))
+FLEET_SUBJECT = "fleet:drain"
+FLEET_DRAIN_RATIO_DEFAULT = 0.7
+FLEET_DRAIN_MIN_AGENTS_DEFAULT = 2
 
 _RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
 _SCREEN_HASH = re.compile(r"^[0-9a-f]{16}$")
@@ -403,7 +422,7 @@ def state_paths():
 
 def read_state(path):
     if not os.path.exists(path):
-        return {"version": STATE_VERSION, "agents": {}}
+        return {"version": STATE_VERSION, "agents": {}, "fleet": {"fired": False, "since": None}}
     try:
         with open(path, "r", encoding="utf-8") as handle:
             value = json.load(handle)
@@ -429,6 +448,15 @@ def read_state(path):
         emitted = entry.get("emitted")
         if emitted is not None and emitted not in STATE_EMITTED:
             raise NzmError(f"corrupt state file {path} (not overwritten): bad emitted state for {subject!r}")
+    fleet = value.get("fleet", {"fired": False, "since": None})
+    if not isinstance(fleet, dict):
+        raise NzmError(f"corrupt state file {path} (not overwritten): 'fleet' must be an object")
+    reject_unknown_keys(fleet, FLEET_STATE_KEYS, "state.fleet")
+    if fleet.get("fired") not in (True, False):
+        raise NzmError(f"corrupt state file {path} (not overwritten): fleet.fired must be a boolean")
+    if fleet.get("fired") and fleet.get("since") is not None:
+        parse_rfc3339(fleet["since"], "state.fleet.since")
+    value["fleet"] = fleet
     return value
 
 
@@ -482,6 +510,98 @@ def quiet_seconds_from_env():
     return value
 
 
+def drain_config_from_env():
+    """Fleet drain gate: NZM_DRAIN_RATIO (0.0-1.0, default 0.7) and
+    NZM_DRAIN_MIN_AGENTS (>=1, default 2). Dies on garbage like
+    quiet_seconds_from_env."""
+    ratio_raw = os.environ.get("NZM_DRAIN_RATIO")
+    ratio = FLEET_DRAIN_RATIO_DEFAULT
+    if ratio_raw is not None:
+        try:
+            ratio = float(ratio_raw)
+        except ValueError:
+            raise NzmError(f"NZM_DRAIN_RATIO must be a number in [0.0, 1.0], got {ratio_raw!r}")
+        if not 0.0 <= ratio <= 1.0:
+            raise NzmError(f"NZM_DRAIN_RATIO must be a number in [0.0, 1.0], got {ratio_raw!r}")
+    min_raw = os.environ.get("NZM_DRAIN_MIN_AGENTS")
+    min_agents = FLEET_DRAIN_MIN_AGENTS_DEFAULT
+    if min_raw is not None:
+        try:
+            min_agents = int(min_raw)
+        except ValueError:
+            raise NzmError(f"NZM_DRAIN_MIN_AGENTS must be an integer >= 1, got {min_raw!r}")
+        if min_agents < 1:
+            raise NzmError(f"NZM_DRAIN_MIN_AGENTS must be an integer >= 1, got {min_raw!r}")
+    return ratio, min_agents
+
+
+def fleet_tally(sessions):
+    """Fleet composition over agents in running sessions only.
+
+    Returns None when no tasked agents exist (Idle/Busy/Waiting). Error and
+    Stopped agents are excluded from the denominator: they carry their own
+    notification path and are not 'tasked' in the actionable sense.
+    Waiting counts as idle (clarifications drain the operator).
+    """
+    idle_labels = []
+    busy = 0
+    waiting = 0
+    for session in sessions:
+        if session["status"] != "running":
+            continue
+        for agent in session["agents"]:
+            status = agent["status"]
+            if status == "Idle":
+                idle_labels.append(agent["label"])
+            elif status == "Waiting":
+                idle_labels.append(agent["label"])
+                waiting += 1
+            elif status == "Busy":
+                busy += 1
+    idle = len(idle_labels)
+    tasked = idle + busy
+    if tasked == 0:
+        return None
+    return {
+        "idle": idle,
+        "busy": busy,
+        "waiting": waiting,
+        "total": tasked,
+        "ratio": idle / tasked,
+        "idle_labels": idle_labels,
+    }
+
+
+def fleet_drain_record(tally, generated_at, threshold):
+    """One fleet drain record. Idempotent per (tally, generated_at): the
+    core's prime-then-deliver requires consecutive identical emissions for
+    event_id-less snapshot records, so callers re-emit this unchanged while
+    the fired state persists."""
+    labels = tally["idle_labels"]
+    shown = labels[:10]
+    label_text = ", ".join(shown) + (f" (+{len(labels) - len(shown)} more)" if len(labels) > len(shown) else "")
+    meta = {
+        "idle": tally["idle"],
+        "busy": tally["busy"],
+        "waiting": tally["waiting"],
+        "total": tally["total"],
+        "ratio": round(tally["ratio"], 4),
+        "threshold": threshold,
+        "idle_labels": label_text,
+        "generated_at": generated_at,
+    }
+    return {
+        "version": 1,
+        "source": SOURCE,
+        "subject": FLEET_SUBJECT,
+        "state": "idle",
+        "mode": "snapshot",
+        "title": "Fleet drained",
+        "message": f"{tally['idle']}/{tally['total']} agents idle — time to prompt them along",
+        "metadata": meta,
+    }
+
+
 def record(subject, state, *, robot_session_status, robot_agent_status, activity, generated_at, quiet=None):
     meta = {
         "robot_status": robot_agent_status,
@@ -525,6 +645,7 @@ def main():
         if nzm is None:
             raise NzmError("nzm executable not found on PATH")
         quiet_seconds = quiet_seconds_from_env()
+        drain_ratio, drain_min_agents = drain_config_from_env()
         robot_doc = run_nzm_json(nzm, "robot", "snapshot", label="nzm robot snapshot")
         activity_doc = run_nzm_json(nzm, "activity", "snapshot", label="nzm activity snapshot")
         sessions = validate_robot(robot_doc)
@@ -555,6 +676,26 @@ def main():
                     decision = "stopped"
                 elif robot_status == "Error":
                     decision = "error"
+                elif robot_status == "Waiting":
+                    # Clarification-prompted: needs the operator now,
+                    # regardless of quiet-clock state. Re-emitted every run
+                    # while it persists (prime-then-deliver contract).
+                    new_agents[subject] = {
+                        "screen_hash": agent["screen_hash"],
+                        "hash_seen_at": entry["hash_seen_at"] if entry is not None else utc_iso(agent["observed_dt"]),
+                        "emitted": "waiting",
+                    }
+                    out.append(
+                        record(
+                            subject,
+                            "idle",
+                            robot_session_status=session_status,
+                            robot_agent_status=robot_status,
+                            activity=agent,
+                            generated_at=activity["generated_at"],
+                        )
+                    )
+                    continue
                 elif agent["probe"] == "unknown":
                     # No evidence: never fabricate a record; preserve any
                     # existing hysteresis state untouched.
@@ -646,7 +787,44 @@ def main():
                     )
                 )
 
-            write_state(state_path, {"version": STATE_VERSION, "agents": new_agents})
+            # Fleet drain gate: edge-triggered on the idle ratio crossing
+            # the threshold, over tasked agents (Idle/Busy/Waiting) in
+            # running sessions. Waiting counts as idle. Below the minimum
+            # tasked-agent count the gate is baseline/unarmed and a fired
+            # state re-arms silently (re-tasking is not a notification).
+            tally = fleet_tally(sessions)
+            fleet = state["fleet"]
+            if tally is not None and tally["total"] >= drain_min_agents and tally["ratio"] >= drain_ratio:
+                if not fleet["fired"]:
+                    fleet["fired"] = True
+                    fleet["since"] = activity["generated_at"]
+                    out.append(fleet_drain_record(tally, activity["generated_at"], drain_ratio))
+                else:
+                    # Re-emit identically while fired so the core's
+                    # prime-then-deliver flow has consecutive emissions.
+                    out.append(fleet_drain_record(tally, activity["generated_at"], drain_ratio))
+            elif fleet["fired"]:
+                if tally is None or tally["ratio"] < drain_ratio:
+                    fleet["fired"] = False
+                    fleet["since"] = None
+                    # Silent re-arm: an active record changes the core's
+                    # fingerprint for this subject (active vs idle), clearing
+                    # its delivered transports so the NEXT crossing delivers.
+                    # Without it a re-fire would collide with the old idle
+                    # fingerprint and never notify. active is not in
+                    # NOTIFY_STATES, so this itself never pings.
+                    out.append(
+                        {
+                            "version": 1,
+                            "source": SOURCE,
+                            "subject": FLEET_SUBJECT,
+                            "state": "active",
+                            "mode": "snapshot",
+                            "metadata": {"generated_at": activity["generated_at"]},
+                        }
+                    )
+
+            write_state(state_path, {"version": STATE_VERSION, "agents": new_agents, "fleet": fleet})
             for rec in out:
                 print(json.dumps(rec, ensure_ascii=False, separators=(",", ":")))
         finally:

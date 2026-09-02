@@ -828,6 +828,39 @@ python3 notifier_ng.py source plugins/zellij.py --session work
 python3 notifier_ng.py source plugins/zellij.py --all
 ```
 
+### NZM
+
+[plugins/nzm.py](plugins/nzm.py) queries the NZM registry and probe layer
+(`nzm robot snapshot` for lifecycle truth, `nzm activity snapshot` for
+screen-probe evidence; both joined per `<session>:<label>` subject) and
+emits per-agent snapshots plus one optional fleet-level drain record:
+
+- a stopped session or `Stopped` agent → `stopped` (re-emitted while it
+  persists);
+- an `Error` agent → `error` (re-emitted while it persists);
+- a `Waiting` agent (clarification prompt) → `idle` (re-emitted while it
+  persists; needs operator attention regardless of the quiet clock);
+- an observed, screen-unchanged agent past `NZM_QUIET_SECONDS`
+  (default 900) → `idle` with `quiet_only` metadata;
+- a changed screen hash → `active` rearm (never notifies).
+
+**Fleet drain gate** (subject `fleet:drain`): over tasked agents
+(`Idle` + `Busy` + `Waiting`) in running sessions, when
+`(Idle + Waiting) / tasked` crosses `NZM_DRAIN_RATIO` (default `0.7`)
+with at least `NZM_DRAIN_MIN_AGENTS` tasked agents (default `2`), one
+`idle` record fires naming the idle agents ("Fleet drained — time to
+prompt them along"); it re-emits unchanged while the drained state
+persists and the gate re-arms silently (an `active` record, never
+delivered) when the ratio drops back below the threshold. `Error` and
+`Stopped` agents are excluded from the ratio (they have their own
+notification path); below the minimum agent count the gate stays silent.
+
+```bash
+python3 notifier_ng.py source plugins/nzm.py
+# tuning:
+NZM_DRAIN_RATIO=0.8 NZM_DRAIN_MIN_AGENTS=3 python3 notifier_ng.py source plugins/nzm.py
+```
+
 ## Operational commands
 
 The only delivery path is `ingest`; the source sections above give the exact

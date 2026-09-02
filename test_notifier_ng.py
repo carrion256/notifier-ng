@@ -1328,7 +1328,8 @@ class NzmPluginTests(NzBaseTestCase):
             self.assertEqual(
                 self.state_path(ts).read_text(encoding="utf-8"),
                 '{"version":1,"agents":{"proj:cc_1":{"screen_hash":"1111111111111111",'
-                '"hash_seen_at":"2026-08-19T09:00:00+00:00","emitted":null}}}',
+                '"hash_seen_at":"2026-08-19T09:00:00+00:00","emitted":null}},'
+                '"fleet":{"fired":false,"since":null}}',
             )
             # Pass 2: unchanged hash below NZM_QUIET_SECONDS stays silent.
             act = self.activity_snapshot(
@@ -1747,7 +1748,7 @@ class NzmPluginTests(NzBaseTestCase):
                 quiet=60,
             )
             self.assertNoRecords(proc)
-            self.assertEqual(self.read_state(ts), {"version": 1, "agents": {}})
+            self.assertEqual(self.read_state(ts), {"version": 1, "agents": {}, "fleet": {"fired": False, "since": None}})
 
     def test_lock_file_is_stable_and_state_write_atomic(self):
         with TempState() as ts:
