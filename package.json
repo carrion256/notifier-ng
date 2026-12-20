@@ -22,7 +22,7 @@
     "oh-my-pi"
   ],
   "author": "notifier-ng contributors",
-  "license": "GPL-3.0-only",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "bun": ">=1.0.0"
   },

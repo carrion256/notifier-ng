@@ -985,7 +985,7 @@ directories; there are no lint, format, or build steps to run.
 | [config.summarizer.example.json](config.summarizer.example.json) | Example config with the summarizer and remote context enabled |
 | [test_notifier_ng.py](test_notifier_ng.py) | Full behavioral test suite (stdlib only) |
 | [package.json](package.json) | Declarative metadata for this repository (`"private": true` — this is not an npm package; the only Bun-touching surface is the optional OMP adapter, declared as an engine and peer dependency) |
-| [LICENSE](LICENSE) / [NOTICE](NOTICE) | GNU GPL version 3 and attribution/dependency notices |
+| [LICENSE](LICENSE) / [NOTICE](NOTICE) | MITNC-1.0 and attribution/dependency notices |
 
 ## Limitations
 
@@ -1011,7 +1011,7 @@ directories; there are no lint, format, or build steps to run.
 
 ## License
 
-GPL-3.0-only. See [LICENSE](LICENSE) and [NOTICE](NOTICE). The core,
+MIT + NO CLAUDE License (MITNC-1.0). See [LICENSE](LICENSE) and [NOTICE](NOTICE). The core,
 installer, plugins, and summarizer use the Python standard library only;
 no third-party Python dependency is installed or vendored. The optional OMP
 adapter requires the Bun runtime and the OMP harness's
